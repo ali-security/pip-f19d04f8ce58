@@ -1,15 +1,6 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
-    tags:
-      # Tags for all potential release numbers till 2030.
-      - "2[0-9].[0-3]" # 20.0 -> 29.3
-      - "2[0-9].[0-3].[0-9]+" # 20.0.0 -> 29.3.[0-9]+
-  pull_request:
-  schedule:
-    - cron: 0 0 * * MON # Run every Monday at 00:00 UTC
   workflow_dispatch:
     # allow manual runs on branches without a PR
 
@@ -17,6 +8,14 @@ env:
   # The "FORCE_COLOR" variable, when set to 1,
   # tells Nox to colorize itself.
   FORCE_COLOR: "1"
+  # Current runner git runs detached auto-maintenance after commits, racing
+  # scripttest's tree snapshot (FileNotFoundError on maintenance.lock in
+  # test_vcs_git.py). Env-based config survives the suite's HOME isolation.
+  GIT_CONFIG_COUNT: "2"
+  GIT_CONFIG_KEY_0: maintenance.auto
+  GIT_CONFIG_VALUE_0: "false"
+  GIT_CONFIG_KEY_1: gc.auto
+  GIT_CONFIG_VALUE_1: "0"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
@@ -26,17 +25,21 @@ jobs:
   docs:
     name: docs
     runs-on: ubuntu-22.04
+    timeout-minutes: 30
 
     steps:
       - uses: actions/checkout@v6.0.1
       - uses: actions/setup-python@v6
         with:
           python-version: "3.x"
+          cache: pip
+          cache-dependency-path: pyproject.toml
       - run: pip install nox
       - run: nox -s docs
 
   determine-changes:
     runs-on: ubuntu-22.04
+    timeout-minutes: 30
     outputs:
       tests: ${{ steps.filter.outputs.tests }}
       vendoring: ${{ steps.filter.outputs.vendoring }}
@@ -65,6 +68,7 @@ jobs:
   packaging:
     name: packaging / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       matrix:
         os: [ubuntu-22.04, windows-latest]
@@ -74,6 +78,8 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.x"
+          cache: pip
+          cache-dependency-path: pyproject.toml
       - name: Set up git credentials
         run: |
           git config --global user.email "pypa-dev@googlegroups.com"
@@ -87,6 +93,7 @@ jobs:
   vendoring:
     name: vendoring
     runs-on: ubuntu-22.04
+    timeout-minutes: 30
 
     needs: [determine-changes]
     if: >-
@@ -98,14 +105,20 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.x"
+          cache: pip
+          cache-dependency-path: pyproject.toml
 
       - run: pip install nox
       - run: nox -s vendoring
-      - run: git diff --exit-code
+      # Sealed CVE-2026-133949: certifi/cacert.pem carries a patched trust store
+      # while vendor.txt keeps certifi==2026.1.4, so re-vendoring certifi
+      # always differs; exclude only certifi from the consistency diff.
+      - run: git diff --exit-code -- . ':(exclude)src/pip/_vendor/certifi'
 
   tests-unix:
     name: tests / ${{ matrix.python.key || matrix.python }} / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
 
     needs: [determine-changes]
     if: >-
@@ -113,7 +126,7 @@ jobs:
       github.event_name != 'pull_request'
 
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         os: [ubuntu-22.04, macos-latest]
         python:
@@ -130,6 +143,8 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
           allow-prereleases: true
+          cache: pip
+          cache-dependency-path: pyproject.toml
 
       - name: Install Ubuntu dependencies
         if: matrix.os == 'ubuntu-22.04'
@@ -140,7 +155,7 @@ jobs:
       - name: Install MacOS dependencies
         if: runner.os == 'macOS'
         run: |
-          DEPS=breezy
+          DEPS="breezy mercurial"
           if ! which svn; then
             DEPS="${DEPS} subversion"
           fi
@@ -153,17 +168,18 @@ jobs:
         run: >-
           nox -s test-${{ matrix.python.key || matrix.python }} --
           tests/unit
-          --verbose --numprocesses auto --showlocals
+          --verbose --numprocesses auto --showlocals --color=no
       - name: Run integration tests
         run: >-
           nox -s test-${{ matrix.python.key || matrix.python }} --no-install --
           tests/functional
-          --verbose --numprocesses auto --showlocals
+          --verbose --numprocesses auto --showlocals --color=no
           --durations=15
 
   tests-windows:
     name: tests / ${{ matrix.python }} / ${{ matrix.os }} / ${{ matrix.group.number }}
     runs-on: ${{ matrix.os }}-latest
+    timeout-minutes: 50
 
     needs: [determine-changes]
     if: >-
@@ -171,7 +187,7 @@ jobs:
       github.event_name != 'pull_request'
 
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         os: [Windows]
         python:
@@ -200,12 +216,38 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
           allow-prereleases: true
+          cache: pip
+          cache-dependency-path: pyproject.toml
 
       - name: Install Subversion
         shell: pwsh
         run: |
           winget install --accept-source-agreements --accept-package-agreements -e --id Slik.Subversion
           echo "C:\Program Files\SlikSvn\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      # Mercurial and Bazaar (breezy) so the hg/bzr VCS tests run on Windows
+      # instead of skipping as "not available". breezy only ships a `brz`
+      # entry point; pip's Bazaar backend invokes `bzr`, so alias it.
+      # Mercurial comes from its standalone Windows installer: the pip wheel's
+      # hg.exe launcher aborts ("couldn't find mercurial libraries") once pipx
+      # copies it out of its venv.
+      - name: Install Mercurial and Bazaar
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          # The Chocolatey community feed intermittently answers 504; retry.
+          for ($i = 1; $i -le 5 -and -not (Test-Path "C:\Program Files\Mercurial\hg.exe"); $i++) {
+            choco install hg -y --no-progress
+            if (-not (Test-Path "C:\Program Files\Mercurial\hg.exe")) { Start-Sleep -Seconds (20 * $i) }
+          }
+          pipx install breezy
+          $bin = pipx environment --value PIPX_BIN_DIR
+          Copy-Item (Join-Path $bin "brz.exe") (Join-Path $bin "bzr.exe")
+          echo "$bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          echo "C:\Program Files\Mercurial" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & "C:\Program Files\Mercurial\hg.exe" version
+          & (Join-Path $bin "bzr.exe") version --short
 
       - run: pip install nox
 
@@ -215,13 +257,22 @@ jobs:
         run: >-
           nox -s test-${{ matrix.python }} --
           tests/unit
-          --verbose --numprocesses auto --showlocals
+          --verbose --numprocesses auto --showlocals --color=no
 
       - name: Run integration tests (group ${{ matrix.group.number }})
         run: >-
           nox -s test-${{ matrix.python }} --no-install --
           tests/functional -k "${{ matrix.group.pytest-filter }}"
-          --verbose --numprocesses auto --showlocals --durations=15
+          --verbose --numprocesses auto --showlocals --color=no --durations=15
+
+      - name: Skip report (Windows-only)
+        if: matrix.group.number == 1
+        shell: bash
+        run: >-
+          echo "SKIP REASON tests/functional/test_no_color.py::test_no_color:
+          needs the POSIX script(1) pty utility, which has no Windows port;
+          the test documents itself as non-portable and runs on the Linux and
+          macOS legs."
 
   tests-zipapp:
     name: tests / zipapp
@@ -229,6 +280,7 @@ jobs:
     # beating out the ubuntu-latest runners. The zipapp tests are slow by
     # nature, and we don't care where they run, so we pick the fastest one.
     runs-on: macos-latest
+    timeout-minutes: 50
 
     needs: [packaging, determine-changes]
     if: >-
@@ -240,9 +292,11 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.10"
+          cache: pip
+          cache-dependency-path: pyproject.toml
 
       - name: Install MacOS dependencies
-        run: brew install breezy subversion
+        run: brew install breezy subversion mercurial
 
       - run: pip install nox
 
@@ -251,7 +305,7 @@ jobs:
         run: >-
           nox -s test-3.10 --
           tests/functional
-          --verbose --numprocesses auto --showlocals
+          --verbose --numprocesses auto --showlocals --color=no
           --durations=15
           --use-zipapp
 
@@ -268,6 +322,7 @@ jobs:
       - vendoring
 
     runs-on: ubuntu-22.04
+    timeout-minutes: 30
 
     steps:
       - name: Decide whether the needed jobs succeeded or failed

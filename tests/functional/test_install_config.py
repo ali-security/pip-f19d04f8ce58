@@ -406,7 +406,11 @@ def flags(
         keyring_provider not in [None, "auto"]
         and keyring_provider_implementation != keyring_provider
     ):
-        pytest.skip()
+        pytest.skip(
+            "invalid parametrization: --keyring-provider "
+            f"{keyring_provider} differs from installed implementation "
+            f"{keyring_provider_implementation}"
+        )
 
     flags = []
     if keyring_provider is not None:
